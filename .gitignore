@@ -1,0 +1,7 @@
+# Build / temp artefacts
+*.tmp
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
