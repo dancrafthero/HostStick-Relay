@@ -27,11 +27,11 @@ import (
 
 // Config configures the relay.
 type Config struct {
-	ControlAddr string   // e.g. "0.0.0.0:64002"
-	PublicHost  string   // advertised address players use (IP or DDNS name)
-	PortRange   [2]int   // inclusive fallback port range, e.g. {64005, 64200}
-	StateFile   string   // persisted registrations + allocations
-	TLSCert     string   // if both set, the control listener uses TLS
+	ControlAddr string // e.g. "0.0.0.0:64002"
+	PublicHost  string // advertised address players use (IP or DDNS name)
+	PortRange   [2]int // inclusive fallback port range, e.g. {64005, 64200}
+	StateFile   string // persisted registrations + allocations
+	TLSCert     string // if both set, the control listener uses TLS
 	TLSKey      string
 	ClaimCodes  []string // one-time codes for first registration
 	LogRequests bool
@@ -212,11 +212,10 @@ func (s *Server) handleConn(nc net.Conn) {
 		boxID:   hello.BoxID,
 		conn:    conn,
 		log:     s.log,
+		srv:     s,
 		streams: map[uint32]*stream{},
 	}
-	for _, t := range tunnels {
-		s.attach(ac, t)
-	}
+	s.reconcileListeners(ac, tunnels)
 	defer s.detach(ac)
 
 	if err := conn.SendJSON(proto.TReady, proto.Ready{
@@ -292,34 +291,68 @@ func (s *Server) authenticate(hello proto.Hello, auth proto.Auth, nonce string) 
 	return nil
 }
 
+// allocate reconciles the box's persisted allocations against the tunnels it
+// currently declares, then allocates a public port for each. Tunnels the box no
+// longer declares are dropped so their ports are freed for reuse — a deleted
+// server must not keep holding its relay port. A tunnel that is still declared
+// keeps its port across reconnects, and is re-homed to its requested
+// (port-preserving) port if it drifted.
 func (s *Server) allocate(boxID string, reqs []proto.TunnelRequest) ([]proto.Tunnel, error) {
-	if len(reqs) == 0 {
-		return nil, fmt.Errorf("no tunnels declared")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var out []proto.Tunnel
+	declared := map[string]bool{}
+	for _, req := range reqs {
+		if name := strings.TrimSpace(req.Name); name != "" {
+			declared[name] = true
+		}
+	}
+
+	// Drop this box's allocations for tunnels it no longer declares.
+	prefix := boxID + "/"
+	for key := range s.state.Ports {
+		if strings.HasPrefix(key, prefix) && !declared[strings.TrimPrefix(key, prefix)] {
+			delete(s.state.Ports, key)
+		}
+	}
+
+	// Recompute the used-port set from the reconciled persisted allocations.
+	s.usedPorts = map[int]bool{}
+	for _, p := range s.state.Ports {
+		s.usedPorts[p] = true
+	}
+
+	out := make([]proto.Tunnel, 0, len(declared))
+	seen := map[string]bool{}
 	for _, req := range reqs {
 		name := strings.TrimSpace(req.Name)
-		if name == "" {
+		if name == "" || seen[name] {
 			continue
 		}
+		seen[name] = true
+
 		key := boxID + "/" + name
+		desired := req.Port
+		usable := desired > 1023 && desired <= 65535
 		port, ok := s.state.Ports[key]
-		if !ok {
-			// Port-preserving: honour the requested port when it is a
-			// usable, unclaimed port; otherwise fall back to the range.
-			desired := req.Port
-			if desired > 1023 && desired <= 65535 && !s.usedPorts[desired] {
+		if ok {
+			// Re-home to the requested port if it is still the port-preserving
+			// target and it is free (fixes ports left on the wrong value).
+			if usable && desired != port && !s.usedPorts[desired] {
+				delete(s.usedPorts, port)
 				port = desired
-			} else {
-				p, err := s.freePortLocked()
-				if err != nil {
-					return nil, err
-				}
-				port = p
+				s.state.Ports[key] = port
 			}
+		} else if usable && !s.usedPorts[desired] {
+			port = desired
+			s.state.Ports[key] = port
+		} else {
+			p, err := s.freePortLocked()
+			if err != nil {
+				s.log.Printf("box %s: no public port for tunnel %q: %v", boxID, name, err)
+				continue
+			}
+			port = p
 			s.state.Ports[key] = port
 		}
 		s.usedPorts[port] = true
@@ -339,6 +372,33 @@ func (s *Server) freePortLocked() (int, error) {
 		return p, nil
 	}
 	return 0, fmt.Errorf("no free public port in range %d-%d", s.cfg.PortRange[0], s.cfg.PortRange[1])
+}
+
+// reconcileListeners makes the box's public listeners match the tunnels it now
+// declares: listeners for removed tunnels (or a tunnel whose port moved) are
+// closed and their public port released, and listeners for new tunnels are
+// created.
+func (s *Server) reconcileListeners(ac *agentConn, tunnels []proto.Tunnel) {
+	want := map[string]int{}
+	for _, t := range tunnels {
+		want[t.Name] = t.PublicPort
+	}
+	s.mu.Lock()
+	for port, pl := range s.listeners {
+		if pl.box != ac.boxID {
+			continue
+		}
+		if wp, ok := want[pl.name]; ok && wp == port {
+			continue // unchanged
+		}
+		_ = pl.ln.Close()
+		delete(s.listeners, port)
+		delete(s.usedPorts, port)
+	}
+	s.mu.Unlock()
+	for _, t := range tunnels {
+		s.attach(ac, t)
+	}
 }
 
 func (s *Server) attach(ac *agentConn, t proto.Tunnel) {
@@ -414,6 +474,7 @@ type agentConn struct {
 	boxID string
 	conn  *proto.Conn
 	log   *log.Logger
+	srv   *Server
 
 	mu       sync.Mutex
 	streams  map[uint32]*stream
@@ -547,10 +608,39 @@ func (a *agentConn) dispatch() {
 			a.mu.Lock()
 			a.lastPong = time.Now()
 			a.mu.Unlock()
+		case proto.TTunnels:
+			a.applyTunnels(f.Payload)
 		case proto.TError:
 			return
 		}
 	}
+}
+
+// applyTunnels handles a live tunnel-set update from the agent: it reconciles
+// allocations and listeners, then replies with the (re)allocated tunnels.
+func (a *agentConn) applyTunnels(payload []byte) {
+	s := a.srv
+	if s == nil {
+		return
+	}
+	var msg proto.TunnelsMsg
+	if json.Unmarshal(payload, &msg) != nil {
+		return
+	}
+	tunnels, err := s.allocate(a.boxID, msg.Tunnels)
+	if err != nil {
+		_ = a.conn.SendJSON(proto.TError, proto.ErrorMsg{Error: err.Error()})
+		return
+	}
+	s.reconcileListeners(a, tunnels)
+	if err := a.conn.SendJSON(proto.TReady, proto.Ready{
+		BoxID:      a.boxID,
+		PublicHost: s.cfg.PublicHost,
+		Tunnels:    tunnels,
+	}); err != nil {
+		return
+	}
+	s.log.Printf("box %s updated to %d tunnel(s)", a.boxID, len(tunnels))
 }
 
 func (a *agentConn) signal(id uint32, isErr bool) {

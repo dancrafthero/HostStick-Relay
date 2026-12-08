@@ -22,15 +22,15 @@ import (
 )
 
 type fileConfig struct {
-	RelayHost   string        `json:"relay_host"`
-	RelayPort   int           `json:"relay_port"`
-	TLS         bool          `json:"tls"`
-	TLSCA       string        `json:"tls_ca"`
-	Insecure    bool          `json:"insecure"`
-	ClaimCode   string        `json:"claim_code"`
-	KeyFile     string        `json:"key_file"`
-	ControlAddr string        `json:"control_addr"`
-	BoxID       string        `json:"box_id"`
+	RelayHost   string         `json:"relay_host"`
+	RelayPort   int            `json:"relay_port"`
+	TLS         bool           `json:"tls"`
+	TLSCA       string         `json:"tls_ca"`
+	Insecure    bool           `json:"insecure"`
+	ClaimCode   string         `json:"claim_code"`
+	KeyFile     string         `json:"key_file"`
+	ControlAddr string         `json:"control_addr"`
+	BoxID       string         `json:"box_id"`
 	Tunnels     []agent.Tunnel `json:"tunnels"`
 }
 
@@ -78,14 +78,15 @@ func main() {
 	}
 
 	cfg := agent.Config{
-		TLS:       fc.TLS,
-		TLSCA:     fc.TLSCA,
-		Insecure:  fc.Insecure,
-		ClaimCode: fc.ClaimCode,
-		KeyFile:   fc.KeyFile,
+		TLS:         fc.TLS,
+		TLSCA:       fc.TLSCA,
+		Insecure:    fc.Insecure,
+		ClaimCode:   fc.ClaimCode,
+		KeyFile:     fc.KeyFile,
 		ControlAddr: fc.ControlAddr,
-		BoxID:     fc.BoxID,
-		Tunnels:   fc.Tunnels,
+		BoxID:       fc.BoxID,
+		Tunnels:     fc.Tunnels,
+		ConfigPath:  *cfgPath,
 	}
 	if fc.RelayHost != "" {
 		cfg.RelayAddr = fc.RelayHost + ":" + strconv.Itoa(fc.RelayPort)

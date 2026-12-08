@@ -14,6 +14,12 @@
 //	relay -> agent  READY      {"box_id":..,"public_host":..,"tunnels":[{"name":..,"public_port":..}]}
 //	              | ERROR      {"error": "..."}
 //
+// While connected the agent may (re)declare its tunnel set (a server added or
+// removed on the host) without dropping the connection:
+//
+//	agent -> relay  TUNNELS    {"tunnels":[{"name":..,"port":..}]}
+//	relay -> agent  READY      {...}   (the re-allocated tunnel set)
+//
 // Streams (one per accepted player connection):
 //
 //	relay -> agent  OPEN      payload = tunnel name   (streamID = new stream)
@@ -54,6 +60,7 @@ const (
 	TRst       byte = 0x0B
 	TPing      byte = 0x0C
 	TPong      byte = 0x0D
+	TTunnels   byte = 0x0E
 )
 
 // Frame is one protocol message.
@@ -167,6 +174,13 @@ type Challenge struct {
 // Auth carries the agent's signature over the challenge.
 type Auth struct {
 	Signature string `json:"signature"`
+}
+
+// TunnelsMsg is sent by the agent on a live connection to (re)declare its
+// tunnel set, so a tunnel added or removed on the host is published or
+// withdrawn without dropping the relay connection.
+type TunnelsMsg struct {
+	Tunnels []TunnelRequest `json:"tunnels"`
 }
 
 // Tunnel is one allocated public endpoint.

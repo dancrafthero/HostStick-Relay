@@ -49,6 +49,7 @@ type Config struct {
 	Tunnels     []Tunnel // tunnels to publish
 	ControlAddr string   // loopback control API, e.g. 127.0.0.1:64000
 	Version     string
+	ConfigPath  string // JSON config file this agent watches for tunnel changes
 }
 
 // TunnelStatus is per-tunnel live info.
@@ -81,6 +82,12 @@ type Agent struct {
 	pub   ed25519.PublicKey
 	boxID string
 
+	cfgPath string
+	cfgMod  time.Time
+	cfgSize int64
+
+	tunMu     sync.RWMutex
+	tunnels   []Tunnel
 	localPort map[string]int
 
 	mu          sync.Mutex
@@ -133,9 +140,11 @@ func New(cfg Config, logger *log.Logger) (*Agent, error) {
 		a.localPort[t.Name] = t.LocalPort
 		a.stats[t.Name] = &tunnelStats{}
 	}
+	a.tunnels = append([]Tunnel(nil), cfg.Tunnels...)
 	if err := a.loadIdentity(); err != nil {
 		return nil, err
 	}
+	a.cfgPath = cfg.ConfigPath
 	a.status = Status{
 		BoxID:     a.boxID,
 		Relay:     cfg.RelayAddr,
@@ -189,6 +198,7 @@ func deriveBoxID(pub ed25519.PublicKey) string {
 // Run connects, serves, and reconnects until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
 	go a.serveControl(ctx)
+	go a.watchConfig(ctx)
 
 	backoff := time.Second
 	for {
@@ -248,8 +258,9 @@ func (a *Agent) session(ctx context.Context) error {
 	conn := proto.NewConn(nc)
 	nc.SetDeadline(time.Now().Add(20 * time.Second))
 
-	reqs := make([]proto.TunnelRequest, 0, len(a.cfg.Tunnels))
-	for _, t := range a.cfg.Tunnels {
+	tuns := a.tunnelList()
+	reqs := make([]proto.TunnelRequest, 0, len(tuns))
+	for _, t := range tuns {
 		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort})
 	}
 	hello := proto.Hello{
@@ -311,6 +322,7 @@ func (a *Agent) session(ctx context.Context) error {
 	a.status.Connected = true
 	a.status.PublicHost = ready.PublicHost
 	a.status.LastError = ""
+	a.publicPorts = map[string]int{}
 	for _, t := range ready.Tunnels {
 		a.publicPorts[t.Name] = t.PublicPort
 	}
@@ -342,6 +354,17 @@ func (a *Agent) dispatch(conn *proto.Conn) error {
 		switch f.Type {
 		case proto.TOpen:
 			go a.openStream(conn, f.StreamID, string(f.Payload))
+		case proto.TReady:
+			// Reply to a live tunnel-set update: refresh the published ports.
+			var ready proto.Ready
+			if json.Unmarshal(f.Payload, &ready) == nil {
+				a.mu.Lock()
+				a.publicPorts = map[string]int{}
+				for _, t := range ready.Tunnels {
+					a.publicPorts[t.Name] = t.PublicPort
+				}
+				a.mu.Unlock()
+			}
 		case proto.TData:
 			a.streamMu.Lock()
 			st := a.streams[f.StreamID]
@@ -367,7 +390,9 @@ func (a *Agent) dispatch(conn *proto.Conn) error {
 }
 
 func (a *Agent) openStream(conn *proto.Conn, id uint32, name string) {
+	a.tunMu.RLock()
 	localPort, ok := a.localPort[name]
+	a.tunMu.RUnlock()
 	if !ok {
 		_ = conn.Send(proto.TOpenErr, id, []byte("unknown tunnel "+name))
 		return
@@ -455,8 +480,9 @@ func (a *Agent) tunnelStatus() []TunnelStatus {
 	}
 	a.streamMu.Unlock()
 
-	out := make([]TunnelStatus, 0, len(a.cfg.Tunnels))
-	for _, t := range a.cfg.Tunnels {
+	tuns := a.tunnelList()
+	out := make([]TunnelStatus, 0, len(tuns))
+	for _, t := range tuns {
 		st := a.statsFor(t.Name)
 		out = append(out, TunnelStatus{
 			Name:        t.Name,
@@ -468,6 +494,106 @@ func (a *Agent) tunnelStatus() []TunnelStatus {
 		})
 	}
 	return out
+}
+
+// tunnelList returns a copy of the current tunnel set.
+func (a *Agent) tunnelList() []Tunnel {
+	a.tunMu.RLock()
+	defer a.tunMu.RUnlock()
+	out := make([]Tunnel, len(a.tunnels))
+	copy(out, a.tunnels)
+	return out
+}
+
+// setTunnels replaces the live tunnel set (rebuilding the local-port map) so
+// new tunnels can be opened and removed ones refused.
+func (a *Agent) setTunnels(tunnels []Tunnel) {
+	a.tunMu.Lock()
+	a.tunnels = append([]Tunnel(nil), tunnels...)
+	lp := make(map[string]int, len(tunnels))
+	for _, t := range tunnels {
+		lp[t.Name] = t.LocalPort
+	}
+	a.localPort = lp
+	a.tunMu.Unlock()
+
+	a.statsMu.Lock()
+	for _, t := range tunnels {
+		if _, ok := a.stats[t.Name]; !ok {
+			a.stats[t.Name] = &tunnelStats{}
+		}
+	}
+	a.statsMu.Unlock()
+}
+
+// watchConfig polls the agent's config file; when it changes, the tunnel set is
+// re-read and pushed to the relay over the live connection, so a server added
+// or removed on the host is published/withdrawn without a reconnect.
+func (a *Agent) watchConfig(ctx context.Context) {
+	if a.cfgPath == "" {
+		return
+	}
+	if info, err := os.Stat(a.cfgPath); err == nil {
+		a.cfgMod = info.ModTime()
+		a.cfgSize = info.Size()
+	}
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			info, err := os.Stat(a.cfgPath)
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Equal(a.cfgMod) && info.Size() == a.cfgSize {
+				continue
+			}
+			a.cfgMod = info.ModTime()
+			a.cfgSize = info.Size()
+			a.reload()
+		}
+	}
+}
+
+// reload re-reads the tunnel list from the config file and pushes it live.
+func (a *Agent) reload() {
+	if a.cfgPath == "" {
+		return
+	}
+	data, err := os.ReadFile(a.cfgPath)
+	if err != nil {
+		return
+	}
+	var fc struct {
+		Tunnels []Tunnel `json:"tunnels"`
+	}
+	if json.Unmarshal(data, &fc) != nil {
+		return
+	}
+	a.setTunnels(fc.Tunnels)
+	a.pushTunnels()
+	a.log.Printf("tunnel set reloaded (%d tunnel(s))", len(fc.Tunnels))
+}
+
+// pushTunnels sends the current tunnel set to the relay if connected.
+func (a *Agent) pushTunnels() {
+	a.connMu.Lock()
+	conn := a.conn
+	a.connMu.Unlock()
+	if conn == nil {
+		return
+	}
+	tuns := a.tunnelList()
+	reqs := make([]proto.TunnelRequest, 0, len(tuns))
+	for _, t := range tuns {
+		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort})
+	}
+	if err := conn.SendJSON(proto.TTunnels, proto.TunnelsMsg{Tunnels: reqs}); err != nil {
+		a.log.Printf("push tunnels: %v", err)
+	}
 }
 
 func (a *Agent) setError(msg string) {
@@ -493,6 +619,11 @@ func (a *Agent) serveControl(ctx context.Context) {
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/reload", func(w http.ResponseWriter, r *http.Request) {
+		go a.reload()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	srv := &http.Server{Addr: a.cfg.ControlAddr, Handler: mux}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
