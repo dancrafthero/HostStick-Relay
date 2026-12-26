@@ -42,6 +42,10 @@ The installer detects your public IP (or asks for it), installs the
 `hoststick-relay` service, generates the tunnel's TLS certificate, opens the
 firewall if `ufw` is active, and prints a one-time **claim code**. Note it down.
 
+Lost the summary or the claim code? You can print it again at any time with
+`sudo hoststick-relay-setup` (it needs root, since the relay config is
+root-only).
+
 Then forward TCP `64002` and `64005-64200` to that machine on your router, and in
 the HostStick panel open **Relay**, then **Set up online networking**, and enter
 the relay address, port `64002`, and the claim code.

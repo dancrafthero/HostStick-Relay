@@ -85,6 +85,9 @@ restart the service.
 
 If something does not work, these are the usual causes.
 
+**Lost the claim code or the setup summary.** Re-print both any time with
+`sudo hoststick-relay-setup`.
+
 **The panel says Offline, or the agent stopped.** Check the relay service with
 `systemctl status hoststick-relay` on the relay machine, and the agent log at
 `runtime/relay/agent.log` on the HostStick host.

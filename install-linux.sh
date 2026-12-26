@@ -15,6 +15,7 @@
 #   --claim CODE         One-time claim code (default: generated).
 #   --no-tls             Disable TLS on the tunnel (not recommended).
 #   --binary PATH        Relay binary to install (default: bundled bin/).
+#   --show               Re-print the setup summary (incl. claim code) and exit.
 #   --uninstall          Remove the service, user and config.
 #
 set -euo pipefail
@@ -26,6 +27,7 @@ SERVICE_USER="hoststick-relay"
 ETC_DIR="/etc/hoststick-relay"
 LIB_DIR="/var/lib/hoststick-relay"
 BIN_PATH="/usr/local/bin/hoststick-relay"
+SETUP_HELPER="/usr/local/bin/hoststick-relay-setup"
 UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
 
 CONTROL_PORT="64002"
@@ -34,10 +36,42 @@ PUBLIC_HOST=""
 CLAIM_CODE=""
 USE_TLS=1
 RELAY_BIN=""
+SHOW=0
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mxx\033[0m %s\n' "$*" >&2; exit 1; }
+
+# The setup summary. Printed at the end of an install, and re-printable later
+# with `--show` or the installed `hoststick-relay-setup` command.
+print_setup_summary() {
+    cat <<EOF
+
+============================================================================
+ HostStick relay setup
+
+   Control/tunnel port : ${CONTROL_PORT}
+   Public game ports   : ${PORT_RANGE}
+   Public host         : ${PUBLIC_HOST}
+   Claim code          : ${CLAIM_CODE}
+
+ Next steps
+   1. On your router, forward TCP ${CONTROL_PORT} AND TCP ${PORT_RANGE}
+      to this machine. (Or place it in the DMZ.)
+   2. Recommended: set up DDNS so your players use a stable name instead of
+      your home IP.
+   3. In HostStick, open Relay -> Set up online networking and enter:
+        Relay address : ${PUBLIC_HOST}
+        Relay port    : ${CONTROL_PORT}
+        Claim code    : ${CLAIM_CODE}
+   4. Manage the service with:  systemctl status|restart ${SERVICE_NAME}
+
+   Re-print this any time:  sudo hoststick-relay-setup
+
+ Config: ${ETC_DIR}/relay.env    State: ${LIB_DIR}/state.json
+============================================================================
+EOF
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -47,6 +81,7 @@ while [ $# -gt 0 ]; do
         --claim) CLAIM_CODE="${2:-}"; shift 2 ;;
         --binary) RELAY_BIN="${2:-}"; shift 2 ;;
         --no-tls) USE_TLS=0; shift ;;
+        --show) SHOW=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -56,11 +91,25 @@ if [ "$(id -u)" != "0" ]; then
     die "Run as root:  sudo bash install-linux.sh ..."
 fi
 
+# ---------------------------------------------------------------- show only
+if [ "${SHOW:-0}" = "1" ]; then
+    [ -r "${ETC_DIR}/relay.env" ] || die "Relay is not installed (no ${ETC_DIR}/relay.env)."
+    # Read the saved keys explicitly rather than sourcing the file: RELAY_ARGS
+    # has spaces and would not parse as a shell assignment.
+    _env_get() { sed -n "s/^$1=//p" "${ETC_DIR}/relay.env" | head -n1; }
+    CONTROL_PORT="$(_env_get CONTROL_PORT)"; CONTROL_PORT="${CONTROL_PORT:-64002}"
+    PUBLIC_HOST="$(_env_get PUBLIC_HOST)"
+    PORT_RANGE="$(_env_get PORT_RANGE)"; PORT_RANGE="${PORT_RANGE:-64005-64200}"
+    CLAIM_CODE="$(_env_get CLAIM_CODE)"
+    print_setup_summary
+    exit 0
+fi
+
 # ---------------------------------------------------------------- uninstall
 if [ "${UNINSTALL:-0}" = "1" ]; then
     log "Stopping and removing ${SERVICE_NAME}..."
     systemctl disable --now "${SERVICE_NAME}" 2>/dev/null || true
-    rm -f "${UNIT}" "${BIN_PATH}"
+    rm -f "${UNIT}" "${BIN_PATH}" "${SETUP_HELPER}"
     systemctl daemon-reload 2>/dev/null || true
     warn "Config left in ${ETC_DIR} and state in ${LIB_DIR} (remove manually if desired)."
     exit 0
@@ -157,6 +206,59 @@ EOF
 chown root:"${SERVICE_USER}" "${ETC_DIR}/relay.env"
 chmod 0640 "${ETC_DIR}/relay.env"
 
+# ---------------------------------------------------------------- helper command
+# A tiny command to re-print the setup summary (with the claim code) later.
+# It reads the root-only config, so it has to be run with sudo.
+log "Installing ${SETUP_HELPER} ..."
+cat >"${SETUP_HELPER}" <<'HELPER'
+#!/usr/bin/env bash
+# Re-print the HostStick relay setup summary, including the one-time claim code.
+# The relay config is readable only by root/the service user, so run with sudo.
+set -euo pipefail
+if [ "$(id -u)" != "0" ]; then
+    echo "Run with sudo:  sudo hoststick-relay-setup" >&2
+    exit 1
+fi
+ENV_FILE="/etc/hoststick-relay/relay.env"
+STATE_FILE="/var/lib/hoststick-relay/state.json"
+if [ ! -r "$ENV_FILE" ]; then
+    echo "HostStick relay is not installed (missing $ENV_FILE)." >&2
+    exit 1
+fi
+_env_get() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n1; }
+CONTROL_PORT="$(_env_get CONTROL_PORT)"; CONTROL_PORT="${CONTROL_PORT:-64002}"
+PORT_RANGE="$(_env_get PORT_RANGE)"; PORT_RANGE="${PORT_RANGE:-64005-64200}"
+PUBLIC_HOST="$(_env_get PUBLIC_HOST)"
+CLAIM_CODE="$(_env_get CLAIM_CODE)"
+cat <<EOF
+
+============================================================================
+ HostStick relay setup
+
+   Control/tunnel port : ${CONTROL_PORT}
+   Public game ports   : ${PORT_RANGE}
+   Public host         : ${PUBLIC_HOST}
+   Claim code          : ${CLAIM_CODE}
+
+ Next steps
+   1. On your router, forward TCP ${CONTROL_PORT} AND TCP ${PORT_RANGE}
+      to this machine. (Or place it in the DMZ.)
+   2. Recommended: set up DDNS so your players use a stable name instead of
+      your home IP.
+   3. In HostStick, open Relay -> Set up online networking and enter:
+        Relay address : ${PUBLIC_HOST}
+        Relay port    : ${CONTROL_PORT}
+        Claim code    : ${CLAIM_CODE}
+
+ Service: systemctl status|restart hoststick-relay
+ Config : ${ENV_FILE}    State : ${STATE_FILE}
+
+ (The claim code is one-time and is spent once a HostStick has connected.)
+============================================================================
+EOF
+HELPER
+chmod 0755 "${SETUP_HELPER}"
+
 # ---------------------------------------------------------------- systemd
 log "Writing ${UNIT} ..."
 cat >"${UNIT}" <<EOF
@@ -196,27 +298,4 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
     ufw allow "${lo}:${hi}/tcp" >/dev/null 2>&1 || true
 fi
 
-cat <<EOF
-
-============================================================================
- HostStick relay installed.
-
-   Control/tunnel port : ${CONTROL_PORT}
-   Public game ports   : ${PORT_RANGE}
-   Public host         : ${PUBLIC_HOST}
-   Claim code          : ${CLAIM_CODE}
-
- Next steps
-   1. On your router, forward TCP ${CONTROL_PORT} AND TCP ${PORT_RANGE}
-      to this machine. (Or place it in the DMZ.)
-   2. Recommended: set up DDNS so your players use a stable name instead of
-      your home IP.
-   3. In HostStick, open Network -> Set up online networking and enter:
-        Relay address : ${PUBLIC_HOST}
-        Relay port    : ${CONTROL_PORT}
-        Claim code    : ${CLAIM_CODE}
-   4. Manage the service with:  systemctl status|restart ${SERVICE_NAME}
-
- Config: ${ETC_DIR}/relay.env    State: ${LIB_DIR}/state.json
-============================================================================
-EOF
+print_setup_summary
