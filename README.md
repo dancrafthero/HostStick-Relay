@@ -35,6 +35,12 @@ On the relay machine:
 sudo apt-get update && sudo apt-get install -y git curl
 git clone https://github.com/dancrafthero/HostStick-Relay.git
 cd HostStick-Relay
+
+# Already cloned this before? Pull first instead of using the stale copy:
+# the installer and this guide change together, so an old checkout can miss
+# commands documented here.
+git pull --ff-only
+
 sudo bash install-linux.sh
 ```
 
