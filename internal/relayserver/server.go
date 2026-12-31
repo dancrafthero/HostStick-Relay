@@ -25,6 +25,27 @@ import (
 	"hoststick/relay/internal/proto"
 )
 
+// Abuse limits. The relay faces the internet, so cap how much state a single
+// source or box can create. A UDP flood (whose source addresses are spoofable)
+// must not grow unbounded.
+const (
+	maxStreamsPerAgent   = 4096 // concurrent player streams per box
+	maxUDPSessions       = 2048 // concurrent UDP sessions per public listener
+	maxUDPSessionsPerIP  = 64   // concurrent UDP sessions from one source
+)
+
+// hostOf returns the IP part of a host:port address (or the whole string).
+func hostOf(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
 // Config configures the relay.
 type Config struct {
 	ControlAddr string // e.g. "0.0.0.0:64002"
@@ -356,7 +377,7 @@ func (s *Server) allocate(boxID string, reqs []proto.TunnelRequest) ([]proto.Tun
 			s.state.Ports[key] = port
 		}
 		s.usedPorts[port] = true
-		out = append(out, proto.Tunnel{Name: name, PublicPort: port})
+		out = append(out, proto.Tunnel{Name: name, PublicPort: port, Transport: req.Transport})
 	}
 	if err := s.saveStateLocked(); err != nil {
 		return nil, err
@@ -392,6 +413,7 @@ func (s *Server) reconcileListeners(ac *agentConn, tunnels []proto.Tunnel) {
 			continue // unchanged
 		}
 		_ = pl.ln.Close()
+		pl.closeUDP()
 		delete(s.listeners, port)
 		delete(s.usedPorts, port)
 	}
@@ -411,7 +433,11 @@ func (s *Server) attach(ac *agentConn, t proto.Tunnel) {
 			s.log.Printf("cannot listen on public port %d: %v", t.PublicPort, err)
 			return
 		}
-		pl = &publicListener{port: t.PublicPort, name: t.Name, box: ac.boxID, ln: ln, log: s.log, cfg: s.cfg}
+		pl = &publicListener{
+			port: t.PublicPort, name: t.Name, box: ac.boxID,
+			ln: ln, log: s.log, cfg: s.cfg,
+			sessions: map[string]*udpSession{},
+		}
 		s.listeners[t.PublicPort] = pl
 		go pl.serve()
 		s.log.Printf("public listener on :%d (tunnel %q, box %s)", t.PublicPort, t.Name, ac.boxID)
@@ -419,6 +445,25 @@ func (s *Server) attach(ac *agentConn, t proto.Tunnel) {
 	pl.mu.Lock()
 	pl.agent = ac
 	pl.mu.Unlock()
+
+	// A UDP (or both) tunnel also needs a UDP socket on the same port.
+	wantUDP := t.Transport == "udp" || t.Transport == "both"
+	pl.udpMu.Lock()
+	if wantUDP && pl.uc == nil {
+		uc, err := net.ListenPacket("udp", ":"+strconv.Itoa(t.PublicPort))
+		if err == nil {
+			pl.uc = uc
+			go pl.serveUDP()
+			go pl.janitor()
+			s.log.Printf("public UDP listener on :%d (tunnel %q)", t.PublicPort, t.Name)
+		} else {
+			s.log.Printf("cannot listen UDP on %d: %v", t.PublicPort, err)
+		}
+	} else if !wantUDP && pl.uc != nil {
+		_ = pl.uc.Close()
+		pl.uc = nil
+	}
+	pl.udpMu.Unlock()
 	s.mu.Unlock()
 }
 
@@ -446,6 +491,17 @@ type publicListener struct {
 
 	mu    sync.RWMutex
 	agent *agentConn
+
+	udpMu    sync.Mutex
+	uc       net.PacketConn
+	sessions map[string]*udpSession
+}
+
+// udpSession maps one remote Bedrock client (address) to an agent stream.
+type udpSession struct {
+	addr     net.Addr
+	streamID uint32
+	last     time.Time
 }
 
 func (l *publicListener) serve() {
@@ -468,6 +524,125 @@ func (l *publicListener) serve() {
 	}
 }
 
+// --- UDP forwarding (Bedrock) ---
+
+// serveUDP reads datagrams from the public port and forwards each to the agent
+// on a per-client stream. Responses come back as TData and are written to the
+// client by dispatch.
+func (l *publicListener) serveUDP() {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := l.uc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		l.mu.RLock()
+		a := l.agent
+		l.mu.RUnlock()
+		if a == nil {
+			continue
+		}
+		data := make([]byte, n)
+		copy(data, buf[:n])
+		id := l.sessionFor(a, addr)
+		if id == 0 {
+			continue
+		}
+		_ = a.conn.Send(proto.TData, id, data)
+	}
+}
+
+func (l *publicListener) sessionFor(a *agentConn, addr net.Addr) uint32 {
+	key := addr.String()
+	l.udpMu.Lock()
+	if s := l.sessions[key]; s != nil {
+		s.last = time.Now()
+		id := s.streamID
+		l.udpMu.Unlock()
+		return id
+	}
+	// Bound state: cap total sessions and sessions from any one source.
+	if len(l.sessions) >= maxUDPSessions {
+		l.udpMu.Unlock()
+		return 0
+	}
+	ip := hostOf(addr)
+	perSource := 0
+	for _, s := range l.sessions {
+		if hostOf(s.addr) == ip {
+			perSource++
+		}
+	}
+	if perSource >= maxUDPSessionsPerIP {
+		l.udpMu.Unlock()
+		return 0
+	}
+	l.udpMu.Unlock()
+
+	id, ok := a.openUDPStream(l, addr)
+	if !ok {
+		return 0
+	}
+	l.udpMu.Lock()
+	l.sessions[key] = &udpSession{addr: addr, streamID: id, last: time.Now()}
+	l.udpMu.Unlock()
+	return id
+}
+
+// janitor closes UDP sessions with no traffic for a while.
+func (l *publicListener) janitor() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		var stale []uint32
+		l.udpMu.Lock()
+		if l.uc == nil {
+			l.udpMu.Unlock()
+			return
+		}
+		now := time.Now()
+		for key, s := range l.sessions {
+			if now.Sub(s.last) > 90*time.Second {
+				delete(l.sessions, key)
+				stale = append(stale, s.streamID)
+			}
+		}
+		l.udpMu.Unlock()
+		if len(stale) == 0 {
+			continue
+		}
+		l.mu.RLock()
+		a := l.agent
+		l.mu.RUnlock()
+		if a == nil {
+			continue
+		}
+		for _, id := range stale {
+			_ = a.conn.Send(proto.TClose, id, nil)
+			a.removeStream(id)
+		}
+	}
+}
+
+func (l *publicListener) dropSession(id uint32) {
+	l.udpMu.Lock()
+	for key, s := range l.sessions {
+		if s.streamID == id {
+			delete(l.sessions, key)
+		}
+	}
+	l.udpMu.Unlock()
+}
+
+func (l *publicListener) closeUDP() {
+	l.udpMu.Lock()
+	if l.uc != nil {
+		_ = l.uc.Close()
+		l.uc = nil
+	}
+	l.udpMu.Unlock()
+}
+
 // --- agent connection + streams ---
 
 type agentConn struct {
@@ -488,10 +663,19 @@ type stream struct {
 	once   sync.Once
 	opened chan struct{}
 	err    bool
+
+	udp  bool
+	pl   *publicListener
+	addr net.Addr
 }
 
 func (a *agentConn) openStream(name string, player net.Conn) {
 	a.mu.Lock()
+	if len(a.streams) >= maxStreamsPerAgent {
+		a.mu.Unlock()
+		_ = player.Close()
+		return
+	}
 	id := a.nextID
 	a.nextID++
 	st := &stream{id: id, player: player, opened: make(chan struct{})}
@@ -536,12 +720,52 @@ func (a *agentConn) openStream(name string, player net.Conn) {
 	}()
 }
 
+func (a *agentConn) openUDPStream(l *publicListener, addr net.Addr) (uint32, bool) {
+	a.mu.Lock()
+	if len(a.streams) >= maxStreamsPerAgent {
+		a.mu.Unlock()
+		return 0, false
+	}
+	id := a.nextID
+	a.nextID++
+	st := &stream{id: id, udp: true, pl: l, addr: addr, opened: make(chan struct{})}
+	a.streams[id] = st
+	a.mu.Unlock()
+
+	payload, _ := json.Marshal(proto.OpenReq{Name: l.name, UDP: true, Client: addr.String()})
+	if err := a.conn.Send(proto.TOpen, id, payload); err != nil {
+		a.removeStream(id)
+		return 0, false
+	}
+	select {
+	case <-st.opened:
+	case <-time.After(10 * time.Second):
+		_ = a.conn.Send(proto.TRst, id, nil)
+		a.removeStream(id)
+		return 0, false
+	}
+	if st.err {
+		a.removeStream(id)
+		return 0, false
+	}
+	return id, true
+}
+
 func (a *agentConn) removeStream(id uint32) {
 	a.mu.Lock()
 	st := a.streams[id]
 	delete(a.streams, id)
 	a.mu.Unlock()
-	if st != nil {
+	if st == nil {
+		return
+	}
+	if st.udp {
+		if st.pl != nil {
+			st.pl.dropSession(id)
+		}
+		return
+	}
+	if st.player != nil {
 		_ = st.player.Close()
 	}
 }
@@ -578,7 +802,14 @@ func (a *agentConn) dispatch() {
 			a.mu.Lock()
 			st := a.streams[f.StreamID]
 			a.mu.Unlock()
-			if st != nil {
+			if st == nil {
+				break
+			}
+			if st.udp {
+				if st.pl != nil && st.pl.uc != nil {
+					_, _ = st.pl.uc.WriteTo(f.Payload, st.addr)
+				}
+			} else if st.player != nil {
 				if _, werr := st.player.Write(f.Payload); werr != nil {
 					_ = a.conn.Send(proto.TRst, f.StreamID, nil)
 					a.removeStream(f.StreamID)
@@ -590,9 +821,13 @@ func (a *agentConn) dispatch() {
 			delete(a.streams, f.StreamID)
 			a.mu.Unlock()
 			if st != nil {
-				if tc, ok := st.player.(*net.TCPConn); ok {
+				if st.udp {
+					if st.pl != nil {
+						st.pl.dropSession(f.StreamID)
+					}
+				} else if tc, ok := st.player.(*net.TCPConn); ok {
 					_ = tc.CloseWrite()
-				} else {
+				} else if st.player != nil {
 					_ = st.player.Close()
 				}
 			}

@@ -152,8 +152,9 @@ func ReadFrame(r io.Reader) (Frame, error) {
 // port-preserving allocation so the panel stays on 64001 and each game server
 // keeps its own port (64005+), matching the local scheme.
 type TunnelRequest struct {
-	Name string `json:"name"`
-	Port int    `json:"port,omitempty"`
+	Name      string `json:"name"`
+	Port      int    `json:"port,omitempty"`
+	Transport string `json:"transport,omitempty"` // "" or "tcp", "udp", "both"
 }
 
 // Hello is the agent's opening message.
@@ -187,6 +188,7 @@ type TunnelsMsg struct {
 type Tunnel struct {
 	Name       string `json:"name"`
 	PublicPort int    `json:"public_port"`
+	Transport  string `json:"transport,omitempty"`
 }
 
 // Ready is the relay's success reply.
@@ -199,6 +201,15 @@ type Ready struct {
 // ErrorMsg is the relay's failure reply.
 type ErrorMsg struct {
 	Error string `json:"error"`
+}
+
+// OpenReq is the payload of an OPEN frame. A TCP tunnel sends just the tunnel
+// name; a UDP tunnel sends JSON so the agent uses UDP and knows which client
+// datagram stream this is.
+type OpenReq struct {
+	Name   string `json:"name"`
+	UDP    bool   `json:"udp,omitempty"`
+	Client string `json:"client,omitempty"`
 }
 
 // AuthMessage is the exact byte string the agent signs (and the relay verifies).

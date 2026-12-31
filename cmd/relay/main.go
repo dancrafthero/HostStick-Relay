@@ -24,6 +24,10 @@ import (
 
 type multiFlag []string
 
+// Version is the relay build version. Set at build time with
+// -ldflags "-X main.Version=1.0.0".
+var Version = "dev"
+
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
@@ -49,8 +53,14 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM (enables TLS)")
 	tlsKey := flag.String("tls-key", "", "TLS private key PEM")
 	logReq := flag.Bool("log-requests", false, "log each player connection")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Var(&claims, "claim", "one-time claim code (repeatable)")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(Version)
+		return
+	}
 
 	rng, err := parseRange(*ports)
 	if err != nil {
@@ -61,6 +71,7 @@ func main() {
 	}
 
 	logger := log.New(os.Stderr, "relay ", log.LstdFlags)
+	logger.Printf("HostStick relay %s starting", Version)
 	srv, err := relayserver.New(relayserver.Config{
 		ControlAddr: *control,
 		PublicHost:  *publicHost,

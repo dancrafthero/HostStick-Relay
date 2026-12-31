@@ -35,6 +35,7 @@ type Tunnel struct {
 	Name       string `json:"name"`
 	LocalPort  int    `json:"local_port"`
 	PublicPort int    `json:"public_port,omitempty"`
+	Transport  string `json:"transport,omitempty"`
 }
 
 // Config configures the agent.
@@ -261,7 +262,7 @@ func (a *Agent) session(ctx context.Context) error {
 	tuns := a.tunnelList()
 	reqs := make([]proto.TunnelRequest, 0, len(tuns))
 	for _, t := range tuns {
-		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort})
+		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort, Transport: t.Transport})
 	}
 	hello := proto.Hello{
 		Protocol:  proto.ProtocolVersion,
@@ -389,7 +390,13 @@ func (a *Agent) dispatch(conn *proto.Conn) error {
 	}
 }
 
-func (a *Agent) openStream(conn *proto.Conn, id uint32, name string) {
+func (a *Agent) openStream(conn *proto.Conn, id uint32, payload string) {
+	var req proto.OpenReq
+	_ = json.Unmarshal([]byte(payload), &req)
+	name := req.Name
+	if name == "" {
+		name = payload // a plain tunnel name (older relay)
+	}
 	a.tunMu.RLock()
 	localPort, ok := a.localPort[name]
 	a.tunMu.RUnlock()
@@ -397,7 +404,14 @@ func (a *Agent) openStream(conn *proto.Conn, id uint32, name string) {
 		_ = conn.Send(proto.TOpenErr, id, []byte("unknown tunnel "+name))
 		return
 	}
-	local, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(localPort), 10*time.Second)
+	var local net.Conn
+	var err error
+	if req.UDP {
+		// UDP: a connected socket to the local port. One datagram per frame.
+		local, err = net.Dial("udp", "127.0.0.1:"+strconv.Itoa(localPort))
+	} else {
+		local, err = net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(localPort), 10*time.Second)
+	}
 	if err != nil {
 		_ = conn.Send(proto.TOpenErr, id, []byte(err.Error()))
 		return
@@ -589,7 +603,7 @@ func (a *Agent) pushTunnels() {
 	tuns := a.tunnelList()
 	reqs := make([]proto.TunnelRequest, 0, len(tuns))
 	for _, t := range tuns {
-		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort})
+		reqs = append(reqs, proto.TunnelRequest{Name: t.Name, Port: t.PublicPort, Transport: t.Transport})
 	}
 	if err := conn.SendJSON(proto.TTunnels, proto.TunnelsMsg{Tunnels: reqs}); err != nil {
 		a.log.Printf("push tunnels: %v", err)

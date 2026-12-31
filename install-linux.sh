@@ -37,6 +37,7 @@ CLAIM_CODE=""
 USE_TLS=1
 RELAY_BIN=""
 SHOW=0
+AUTO_UPDATE=1
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -81,6 +82,7 @@ while [ $# -gt 0 ]; do
         --claim) CLAIM_CODE="${2:-}"; shift 2 ;;
         --binary) RELAY_BIN="${2:-}"; shift 2 ;;
         --no-tls) USE_TLS=0; shift ;;
+        --no-auto-update) AUTO_UPDATE=0; shift ;;
         --show) SHOW=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         *) die "Unknown option: $1" ;;
@@ -289,6 +291,85 @@ systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
 sleep 1
 systemctl --no-pager --full status "${SERVICE_NAME}" || true
+
+# ---------------------------------------------------------------- auto-update
+# Keep the relay in step with the GitHub release. A small updater command plus
+# a daily systemd timer; disable with --no-auto-update.
+UPDATER="/usr/local/bin/hoststick-relay-update"
+UPDATE_UNIT="/etc/systemd/system/hoststick-relay-update.service"
+UPDATE_TIMER="/etc/systemd/system/hoststick-relay-update.timer"
+
+if [ "${AUTO_UPDATE}" = "1" ]; then
+    log "Installing ${UPDATER} ..."
+    cat >"${UPDATER}" <<'UPDATER'
+#!/usr/bin/env bash
+# HostStick relay auto-updater: installs the newest HostStick-Relay release so
+# a self-hosted relay matches the GitHub release number. Run as root.
+set -euo pipefail
+REPO="dancrafthero/HostStick-Relay"
+BIN="/usr/local/bin/hoststick-relay"
+SERVICE="hoststick-relay"
+ARCH="linux-amd64"
+API="https://api.github.com/repos/${REPO}/releases/latest"
+log() { echo "hoststick-relay-update: $*"; }
+[ "$(id -u)" = "0" ] || { echo "Run as root (sudo hoststick-relay-update)." >&2; exit 1; }
+
+CUR=""
+if [ -x "$BIN" ]; then CUR="$("$BIN" -version 2>/dev/null | head -n1 || true)"; fi
+
+JSON="$(curl -fsSL -H 'User-Agent: hoststick-relay-updater' "$API" 2>/dev/null || true)"
+TAG="$(printf '%s' "$JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+[ -n "$TAG" ] || { log "no release found; leaving relay as-is"; exit 0; }
+TAGN="${TAG#v}"
+[ "$TAGN" = "$CUR" ] && { log "already at ${CUR:-unknown}"; exit 0; }
+
+log "updating ${CUR:-unknown} -> ${TAGN}"
+URL="$(printf '%s' "$JSON" | grep -o "https://[^\"]*hoststick-relay-${ARCH}" | head -n1 || true)"
+if [ -z "$URL" ]; then
+    URL="https://raw.githubusercontent.com/${REPO}/${TAG}/bin/hoststick-relay-${ARCH}"
+fi
+
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+curl -fsSL -H 'User-Agent: hoststick-relay-updater' -o "$TMP" "$URL"
+SIZE="$(stat -c %s "$TMP" 2>/dev/null || echo 0)"
+[ "$SIZE" -gt 1000000 ] || { log "downloaded file too small ($SIZE); aborting"; exit 1; }
+install -o root -g root -m 0755 "$TMP" "$BIN"
+systemctl restart "$SERVICE" 2>/dev/null || true
+log "installed ${TAGN} and restarted ${SERVICE}"
+UPDATER
+    chmod 0755 "${UPDATER}"
+
+    cat >"${UPDATE_UNIT}" <<EOF
+[Unit]
+Description=HostStick relay auto-update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${UPDATER}
+EOF
+
+    cat >"${UPDATE_TIMER}" <<EOF
+[Unit]
+Description=Daily HostStick relay auto-update
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now "hoststick-relay-update.timer" >/dev/null 2>&1 || true
+    log "Auto-update enabled (daily). Run 'sudo hoststick-relay-update' to update now."
+else
+    log "Auto-update disabled (--no-auto-update)."
+fi
 
 # ---------------------------------------------------------------- firewall
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
